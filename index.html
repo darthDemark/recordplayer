@@ -384,14 +384,22 @@ function drawCover(c,img,x,y,w,h){
   var s=Math.max(w/img.width,h/img.height),dw=img.width*s,dh=img.height*s;
   c.drawImage(img,x+(w-dw)/2,y+(h-dh)/2,dw,dh);
 }
-function drawPlatterAndVinyl(c){
-  // The platter and its silver rim are part of the photograph — only the
-  // vinyl disc itself is drawn, sized to sit exactly on the photographed
-  // record (radius VR at CX,CY) and cover its tan label.
-  c.fillStyle='#0c0b0b';c.beginPath();c.arc(CX,CY,VR,0,Math.PI*2);c.fill();
+var discCanvas=document.createElement('canvas');discCanvas.width=VR*2;discCanvas.height=VR*2;
+var discDirty=true;
+function buildDisc(){
+  // The whole rotating face of the record — black vinyl, grooves,
+  // label or picture — rendered ONCE into an offscreen disc whenever
+  // the picture, face mode, label color, title or speed changes.
+  // Each frame then only blits this disc at the current angle (plus
+  // two faint trailing blits for motion blur) instead of re-stroking
+  // every groove from scratch, which keeps both the on-screen preview
+  // and the 60fps export capture smooth.
+  var c=discCanvas.getContext('2d');
+  c.setTransform(1,0,0,1,0,0);c.clearRect(0,0,VR*2,VR*2);
+  c.translate(VR,VR);
+  c.fillStyle='#0c0b0b';c.beginPath();c.arc(0,0,VR,0,Math.PI*2);c.fill();
   c.save();
-  c.beginPath();c.arc(CX,CY,VR,0,Math.PI*2);c.clip();
-  c.save();c.translate(CX,CY);c.rotate(state.angle);
+  c.beginPath();c.arc(0,0,VR,0,Math.PI*2);c.clip();
   if(state.faceMode==='full'&&state.imgReady){
     drawCover(c,state.img,-VR,-VR,VR*2,VR*2);
     c.fillStyle='rgba(0,0,0,0.16)';c.beginPath();c.arc(0,0,VR,0,Math.PI*2);c.fill();
@@ -431,6 +439,30 @@ function drawPlatterAndVinyl(c){
     }
   }
   c.restore();
+}
+function drawDiscAt(c,ang,alpha){
+  c.save();c.translate(CX,CY);c.rotate(ang);c.globalAlpha=alpha;
+  c.drawImage(discCanvas,-VR,-VR);c.restore();
+}
+function drawPlatterAndVinyl(c){
+  // The platter and its silver rim are part of the photograph — only
+  // the vinyl disc itself is drawn, sized to sit exactly on the
+  // photographed record (radius VR at CX,CY) and cover its tan label.
+  if(discDirty){buildDisc();discDirty=false;}
+  c.save();
+  c.beginPath();c.arc(CX,CY,VR,0,Math.PI*2);c.clip();
+  drawDiscAt(c,state.angle,1);
+  // rotational motion blur: while the platter is up to speed, two
+  // trailing copies of the disc, ~1.5° and ~3° behind the current
+  // angle, are laid over it at low alpha so the label and grooves
+  // smear slightly like a real camera shutter instead of stepping
+  // frame to frame. Only the record blurs — the deck, table,
+  // tonearm and title card stay perfectly sharp.
+  var spin=Math.min(1,state.rpmNow/25);
+  if(spin>0.05){
+    drawDiscAt(c,state.angle-0.026,0.20*spin);
+    drawDiscAt(c,state.angle-0.052,0.11*spin);
+  }
   // fixed light sheen (does not rotate)
   var sh=c.createLinearGradient(CX-VR,CY-VR,CX+VR,CY+VR);
   sh.addColorStop(0.18,'rgba(255,255,255,0)');
@@ -455,8 +487,23 @@ function labelText(c,onImage){
   c.font='700 10px '+SANS;
   c.fillText(state.speed>40?'45 RPM':'33⅓ RPM  ·  SIDE A',0,58);
 }
+var overlayCanvas=document.createElement('canvas');overlayCanvas.width=W;overlayCanvas.height=H;
+var overlayDirty=true;
 function drawOverlay(c){
   if(!$('overlayToggle').checked)return;
+  // The title card only changes when a title field or one of its
+  // colors does, so it is rendered once into its own offscreen canvas
+  // and blitted each frame. The per-frame scene cost stays at three
+  // blits (photograph, disc, title card) plus the tonearm, instead of
+  // re-measuring and re-drawing every text line 60 times a second.
+  if(overlayDirty){
+    var oc=overlayCanvas.getContext('2d');
+    oc.setTransform(1,0,0,1,0,0);oc.clearRect(0,0,W,H);
+    renderOverlay(oc);overlayDirty=false;
+  }
+  c.drawImage(overlayCanvas,0,0);
+}
+function renderOverlay(c){
   var SANS='"Helvetica Neue",Helvetica,Arial,"DM Sans",system-ui,sans-serif';
   var title=($('titleInput').value||'Untitled');
   var artist=($('artistInput').value||'');
@@ -564,7 +611,7 @@ function setSong(file){
 function setImage(file){
   if(!file)return;
   var url=URL.createObjectURL(file),img=new Image();
-  img.onload=function(){state.img=img;state.imgReady=true;var f=$('imgFileName');f.textContent=file.name;f.classList.remove('none');$('imgBtn').classList.add('done');};
+  img.onload=function(){state.img=img;state.imgReady=true;discDirty=true;var f=$('imgFileName');f.textContent=file.name;f.classList.remove('none');$('imgBtn').classList.add('done');};
   img.src=url;
 }
 $('songBtn').addEventListener('click',function(){$('songInput').click();});
@@ -621,15 +668,18 @@ $('loopToggle').addEventListener('change',function(){audio.loop=this.checked;});
 // colors — native color inputs (color wheel / palette); the scene
 // redraws every animation frame, so picking updates it live, and
 // both targets live on the scene canvas so both reach the export
-$('labelColor').addEventListener('input',function(){state.labelColor=this.value;$('labelColorHex').textContent=this.value.toUpperCase();});
-$('titleColor').addEventListener('input',function(){state.titleColor=this.value;$('titleColorHex').textContent=this.value.toUpperCase();});
-$('eyebrowColor').addEventListener('input',function(){state.eyebrowColor=this.value;$('eyebrowColorHex').textContent=this.value.toUpperCase();});
+$('labelColor').addEventListener('input',function(){state.labelColor=this.value;discDirty=true;$('labelColorHex').textContent=this.value.toUpperCase();});
+$('titleColor').addEventListener('input',function(){state.titleColor=this.value;overlayDirty=true;$('titleColorHex').textContent=this.value.toUpperCase();});
+$('eyebrowColor').addEventListener('input',function(){state.eyebrowColor=this.value;overlayDirty=true;$('eyebrowColorHex').textContent=this.value.toUpperCase();});
+// title fields feed both cached layers (the title card and the text
+// printed on the vinyl label), so typing re-renders both, once
+['titleInput','artistInput','albumInput'].forEach(function(id){$(id).addEventListener('input',function(){overlayDirty=true;discDirty=true;});});
 // face mode
-$('modeFull').addEventListener('click',function(){state.faceMode='full';this.setAttribute('aria-pressed','true');$('modeLabel').setAttribute('aria-pressed','false');});
-$('modeLabel').addEventListener('click',function(){state.faceMode='label';this.setAttribute('aria-pressed','true');$('modeFull').setAttribute('aria-pressed','false');});
+$('modeFull').addEventListener('click',function(){state.faceMode='full';discDirty=true;this.setAttribute('aria-pressed','true');$('modeLabel').setAttribute('aria-pressed','false');});
+$('modeLabel').addEventListener('click',function(){state.faceMode='label';discDirty=true;this.setAttribute('aria-pressed','true');$('modeFull').setAttribute('aria-pressed','false');});
 // speed
-$('spd33').addEventListener('click',function(){state.speed=33.333;this.setAttribute('aria-pressed','true');$('spd45').setAttribute('aria-pressed','false');if(state.playing)state.rpmTarget=state.speed;});
-$('spd45').addEventListener('click',function(){state.speed=45;this.setAttribute('aria-pressed','true');$('spd33').setAttribute('aria-pressed','false');if(state.playing)state.rpmTarget=state.speed;});
+$('spd33').addEventListener('click',function(){state.speed=33.333;discDirty=true;this.setAttribute('aria-pressed','true');$('spd45').setAttribute('aria-pressed','false');if(state.playing)state.rpmTarget=state.speed;});
+$('spd45').addEventListener('click',function(){state.speed=45;discDirty=true;this.setAttribute('aria-pressed','true');$('spd33').setAttribute('aria-pressed','false');if(state.playing)state.rpmTarget=state.speed;});
 
 /* ---------- audio graph for export ---------- */
 var actx=null,streamDest=null;
@@ -664,11 +714,14 @@ exportBtn.addEventListener('click',function(){
   var mime=pickMime();
   if(mime===null){setStatus('This browser cannot record video. Try Chrome, Edge or Safari.','err');return;}
   var isMp4=mime.indexOf('mp4')>-1;
-  var videoStream=canvas.captureStream(30);
+  // capture the scene canvas at 60fps (the dashboard is never part
+  // of this stream — only the canvas is), so the exported spin steps
+  // ~3.3° per frame instead of ~6.7° at 30fps
+  var videoStream=canvas.captureStream(60);
   var tracks=videoStream.getVideoTracks().slice();
   if(streamDest&&state.songLoaded){streamDest.stream.getAudioTracks().forEach(function(t){tracks.push(t);});}
   var rec;
-  try{rec=new MediaRecorder(new MediaStream(tracks),mime?{mimeType:mime,videoBitsPerSecond:8000000}:undefined);}
+  try{rec=new MediaRecorder(new MediaStream(tracks),mime?{mimeType:mime,videoBitsPerSecond:16000000,audioBitsPerSecond:192000}:undefined);}
   catch(e){setStatus('Recording could not start in this browser.','err');return;}
   var chunks=[];
   rec.ondataavailable=function(e){if(e.data&&e.data.size)chunks.push(e.data);};
